@@ -21,6 +21,7 @@ import { parsePaystackCatalog, paystackRequest, verifyPaystackWebhookSignature, 
 import { supabaseAdmin, supabasePublic, audioBucket, type AuthenticatedUser } from "./supabase.js";
 import { registerLiveCallRoutes } from "./live-calls.js";
 import { registerOwnerAdminRoutes } from "./owner-admin.js";
+import { sendWhatsAppBusinessVoiceMessage } from "./messaging/whatsapp-business.js";
 
 const env = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -39,7 +40,7 @@ const env = z.object({
   WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
   WHATSAPP_BUSINESS_ACCOUNT_ID: z.string().optional(),
   WHATSAPP_VERIFY_TOKEN: z.string().optional(),
-  WHATSAPP_GRAPH_API_VERSION: z.string().optional(),
+  WHATSAPP_GRAPH_API_VERSION: z.string().default("v23.0"),
   META_APP_SECRET: z.string().optional(),
   LIVEKIT_URL: z.string().url().optional(),
   LIVEKIT_API_KEY: z.string().optional(),
@@ -298,7 +299,7 @@ app.get("/config", async (_request, reply) => {
     maxAudioSeconds: env.MAX_AUDIO_SECONDS,
     maxTranslationsPerDay: env.MAX_TRANSLATIONS_PER_USER_PER_DAY,
     targetLanguages: languages.map((language) => language.code),
-    channels: { whatsapp: false, telegram: false },
+    channels: { whatsapp: Boolean(env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID), telegram: false },
   };
 });
 app.get("/v1/languages", async () => ({ items: languages }));
@@ -443,6 +444,66 @@ app.get<{ Params: { id: string } }>("/v1/voice/translations/:id", { preHandler: 
     translatedTranscript: job.translated_transcript, audioUrl, error: job.error,
     createdAt: job.created_at, updatedAt: job.updated_at, completedAt: job.completed_at,
   };
+});
+
+app.post<{ Params: { id: string }; Body: { recipient?: string } }>("/v1/voice/translations/:id/whatsapp", {
+  preHandler: authenticate,
+  config: { rateLimit: { max: 3, timeWindow: "15 minutes" } },
+}, async (request, reply) => {
+  if (!env.WHATSAPP_ACCESS_TOKEN || !env.WHATSAPP_PHONE_NUMBER_ID) {
+    return reply.code(503).send({
+      error: "WHATSAPP_BUSINESS_NOT_CONFIGURED",
+      message: "WhatsApp Business delivery is not configured on this server yet.",
+    });
+  }
+  const input = z.object({ recipient: z.string().trim().min(7).max(24) }).safeParse(request.body);
+  if (!input.success) return reply.code(400).send({
+    error: "RECIPIENT_REQUIRED",
+    message: "Enter the recipient's WhatsApp number with country code.",
+  });
+
+  const { data: job, error: lookupError } = await supabaseAdmin.from("voicebridge_jobs")
+    .select("id,status,output_path")
+    .eq("id", request.params.id)
+    .eq("user_id", request.user!.id)
+    .maybeSingle();
+  if (lookupError) {
+    request.log.error({ error: lookupError }, "WhatsApp voice-note job lookup failed");
+    return reply.code(503).send({ error: "TRANSLATION_LOOKUP_FAILED", message: "Could not load this translation." });
+  }
+  if (!job) return reply.code(404).send({ error: "TRANSLATION_NOT_FOUND", message: "This translation does not exist or you do not have access to it." });
+  if (job.status !== "completed" || !job.output_path) {
+    return reply.code(409).send({ error: "TRANSLATION_NOT_READY", message: "Wait until the translated voice note is ready before sending it." });
+  }
+
+  try {
+    const { data: audioFile, error: downloadError } = await supabaseAdmin.storage.from(audioBucket).download(job.output_path);
+    if (downloadError || !audioFile) throw downloadError || new Error("Translated audio file is missing.");
+    const audio = Buffer.from(await audioFile.arrayBuffer());
+    const sent = await sendWhatsAppBusinessVoiceMessage({
+      accessToken: env.WHATSAPP_ACCESS_TOKEN,
+      phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID,
+      graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION,
+      recipient: input.data.recipient,
+      audio,
+      audioMimeType: "audio/ogg; codecs=opus",
+    });
+    request.log.info({ userId: request.user!.id, jobId: job.id, messageId: sent.messageId }, "WhatsApp voice note accepted by Meta");
+    return reply.code(202).send({
+      status: "accepted",
+      channel: "whatsapp",
+      messageId: sent.messageId,
+      recipient: sent.recipient,
+      presentation: "native_voice_note",
+      note: "Meta accepted the voice-note message. Final delivery status depends on WhatsApp.",
+    });
+  } catch (error) {
+    request.log.error({ userId: request.user!.id, jobId: job.id, error }, "WhatsApp voice-note send failed");
+    return reply.code(502).send({
+      error: "WHATSAPP_SEND_FAILED",
+      message: error instanceof Error ? error.message : "WhatsApp could not send this voice note.",
+    });
+  }
 });
 
 app.get("/v1/voice/translations", { preHandler: authenticate }, async (request, reply) => {

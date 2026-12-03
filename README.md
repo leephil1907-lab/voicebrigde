@@ -9,6 +9,7 @@ VoiceBridge AI helps people translate spoken messages while retaining the origin
 - Record and translate voice messages.
 - Preview translated audio before sharing.
 - Prepare audio for sharing through the Android system share menu.
+- Send completed translations through the WhatsApp Business Cloud API as native voice notes (OGG/Opus with `audio.voice: true`).
 - User accounts and private storage.
 - Background processing for translation jobs.
 - Usage limits: 100 translations per UTC day and 20 per hour.
@@ -39,6 +40,6 @@ The project includes a Dockerfile and Render configuration. Set the required ser
 
 ## Notes
 
-Voice translation quality depends on the source recording and provider support. Sharing is user-confirmed; VoiceBridge does not automatically send messages through a personal WhatsApp account.
+Voice translation quality depends on the source recording and provider support. WhatsApp Business delivery is user-confirmed and requires `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_GRAPH_API_VERSION` on the API service. The authenticated endpoint `POST /v1/voice/translations/:id/whatsapp` accepts `{ "recipient": "<international-number>" }` after a translation completes. Meta generates the native waveform in WhatsApp; VoiceBridge does not fabricate waveform bars. Personal WhatsApp sharing remains a separate Android share-sheet flow.
 
 Never commit API keys, access tokens, or private recordings.
