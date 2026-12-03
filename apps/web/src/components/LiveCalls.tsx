@@ -46,6 +46,12 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
   const [busy, setBusy] = useState(false);
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const sidecarRef = useRef<RTCPeerConnection | null>(null);
+  const geminiSocketRef = useRef<WebSocket | null>(null);
+  const geminiContextRef = useRef<AudioContext | null>(null);
+  const geminiProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const geminiSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const geminiMuteRef = useRef<GainNode | null>(null);
+  const geminiNextPlayRef = useRef(0);
   const localStreamRef = useRef<MediaStream | null>(null);
   const channelRef = useRef<ReturnType<SupabaseClient["channel"]> | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -62,6 +68,12 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
   const cleanup = useCallback(() => {
     if (channelRef.current) { void client?.removeChannel(channelRef.current); channelRef.current = null; }
     sidecarRef.current?.close(); sidecarRef.current = null;
+    geminiSocketRef.current?.close(); geminiSocketRef.current = null;
+    geminiProcessorRef.current?.disconnect(); geminiProcessorRef.current = null;
+    geminiSourceRef.current?.disconnect(); geminiSourceRef.current = null;
+    geminiMuteRef.current?.disconnect(); geminiMuteRef.current = null;
+    if (geminiContextRef.current) { void geminiContextRef.current.close(); geminiContextRef.current = null; }
+    geminiNextPlayRef.current = 0;
     peerRef.current?.getSenders().forEach(sender => sender.track?.stop());
     peerRef.current?.close(); peerRef.current = null;
     localStreamRef.current?.getTracks().forEach(track => track.stop()); localStreamRef.current = null;
@@ -113,12 +125,107 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
   };
 
   const startTranslation = useCallback(async (remoteTrack: MediaStreamTrack, call: ActiveCall) => {
-    if (sidecarRef.current) return;
+    if (sidecarRef.current || geminiSocketRef.current) return;
     try {
-      const session = await apiRequest<{ clientSecret: string; targetLanguage: string }>(
+      const session = await apiRequest<{ provider: "gemini" | "openai"; token?: string; clientSecret?: string; targetLanguage: string }>(
         "/v1/live-calls/" + encodeURIComponent(call.id) + "/translation-session",
         { method: "POST" }, await getToken(),
       );
+      if (session.provider === "gemini" && session.token) {
+        const socket = new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=" + encodeURIComponent(session.token));
+        geminiSocketRef.current = socket;
+        const context = new AudioContext();
+        geminiContextRef.current = context;
+        await context.resume();
+        const source = context.createMediaStreamSource(new MediaStream([remoteTrack]));
+        const processor = context.createScriptProcessor(4096, 1, 1);
+        const mute = context.createGain();
+        mute.gain.value = 0;
+        geminiSourceRef.current = source;
+        geminiProcessorRef.current = processor;
+        geminiMuteRef.current = mute;
+        source.connect(processor);
+        processor.connect(mute);
+        mute.connect(context.destination);
+        const encodePcm16 = (input: Float32Array, inputRate: number) => {
+          const ratio = inputRate / 16000;
+          const length = Math.floor(input.length / ratio);
+          const pcm = new Int16Array(length);
+          for (let i = 0; i < length; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+            let sum = 0;
+            for (let j = start; j < end; j++) sum += input[j];
+            const sample = end > start ? sum / (end - start) : 0;
+            pcm[i] = Math.max(-1, Math.min(1, sample)) * (sample < 0 ? 32768 : 32767);
+          }
+          const bytes = new Uint8Array(pcm.buffer);
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+          return btoa(binary);
+        };
+        processor.onaudioprocess = event => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ realtimeInput: { audio: { data: encodePcm16(event.inputBuffer.getChannelData(0), context.sampleRate), mimeType: "audio/pcm;rate=16000" } } }));
+        };
+        socket.onopen = () => {
+          socket.send(JSON.stringify({
+            setup: {
+              model: "models/gemini-4-live-translate",
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              generationConfig: {
+                responseModalities: ["AUDIO"],
+                translationConfig: { targetLanguageCode: session.targetLanguage, echoTargetLanguage: false },
+              },
+            },
+          }));
+          if (remoteAudioRef.current) remoteAudioRef.current.volume = 0.16;
+        };
+        socket.onmessage = event => {
+          try {
+            const message = JSON.parse(event.data) as {
+              serverContent?: {
+                inputTranscription?: { text?: string };
+                outputTranscription?: { text?: string };
+                modelTurn?: { parts?: Array<{ inlineData?: { data?: string } }> };
+              };
+              error?: { message?: string };
+            };
+            const content = message.serverContent;
+            if (content?.inputTranscription?.text) setCaptions(value => (value + "\\n" + content.inputTranscription!.text).slice(-900));
+            if (content?.outputTranscription?.text) setCaptions(value => (value + "\\n→ " + content.outputTranscription!.text).slice(-900));
+            for (const part of content?.modelTurn?.parts || []) {
+              const encoded = part.inlineData?.data;
+              if (!encoded) continue;
+              const binary = atob(encoded);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+              const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+              const audioBuffer = context.createBuffer(1, pcm.length, 24000);
+              const channelData = audioBuffer.getChannelData(0);
+              for (let i = 0; i < pcm.length; i++) channelData[i] = pcm[i] / (pcm[i] < 0 ? 32768 : 32767);
+              const player = context.createBufferSource();
+              player.buffer = audioBuffer;
+              player.connect(context.destination);
+              const startAt = Math.max(context.currentTime + 0.03, geminiNextPlayRef.current);
+              player.start(startAt);
+              geminiNextPlayRef.current = startAt + audioBuffer.duration;
+            }
+            if (message.error?.message) setError("Google live translation reported an audio error. The original call remains available.");
+          } catch { /* ignore malformed provider frames */ }
+        };
+        socket.onerror = () => setError("Google live translation connection failed. The original call audio remains available.");
+        socket.onclose = () => {
+          if (geminiSocketRef.current === socket) {
+            geminiSocketRef.current = null;
+            if (remoteAudioRef.current) remoteAudioRef.current.volume = 1;
+          }
+        };
+        remoteTrack.onmute = () => { if (remoteAudioRef.current) remoteAudioRef.current.volume = 1; };
+        return;
+      }
+      if (!session.clientSecret) throw new Error("The live translation provider did not return a session credential.");
       const pc = new RTCPeerConnection();
       sidecarRef.current = pc;
       const events = pc.createDataChannel("oai-events");
@@ -246,6 +353,11 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
       if (localStreamRef.current) localStreamRef.current.getTracks().forEach(track => track.stop());
       localStreamRef.current = null;
       sidecarRef.current?.close(); sidecarRef.current = null;
+      geminiSocketRef.current?.close(); geminiSocketRef.current = null;
+      geminiProcessorRef.current?.disconnect(); geminiProcessorRef.current = null;
+      geminiSourceRef.current?.disconnect(); geminiSourceRef.current = null;
+      geminiMuteRef.current?.disconnect(); geminiMuteRef.current = null;
+      if (geminiContextRef.current) { void geminiContextRef.current.close(); geminiContextRef.current = null; }
     };
   }, [activeCall?.id, activeCall?.role, client, getToken, startTranslation, cleanup]);
 
