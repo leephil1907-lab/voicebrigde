@@ -194,8 +194,8 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
               error?: { message?: string };
             };
             const content = message.serverContent;
-            if (content?.inputTranscription?.text) setCaptions(value => (value + "\\n" + content.inputTranscription!.text).slice(-900));
-            if (content?.outputTranscription?.text) setCaptions(value => (value + "\\n→ " + content.outputTranscription!.text).slice(-900));
+            if (content?.inputTranscription?.text) setCaptions(value => (value + "\n" + content.inputTranscription!.text).slice(-900));
+            if (content?.outputTranscription?.text) setCaptions(value => (value + "\n→ " + content.outputTranscription!.text).slice(-900));
             for (const part of content?.modelTurn?.parts || []) {
               const encoded = part.inlineData?.data;
               if (!encoded) continue;
