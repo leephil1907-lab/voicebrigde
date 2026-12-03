@@ -8,6 +8,7 @@ type Dependencies = {
   supabaseAdmin: SupabaseClient;
   authenticate: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
   openAiApiKey?: string;
+  geminiApiKey?: string;
 };
 
 const supportedInputLanguages = new Set([
@@ -38,7 +39,7 @@ function fail(reply: FastifyReply, status: number, error: string, message: strin
 }
 
 export function registerLiveCallRoutes(app: FastifyInstance, deps: Dependencies) {
-  const { supabaseAdmin, authenticate, openAiApiKey } = deps;
+  const { supabaseAdmin, authenticate, openAiApiKey, geminiApiKey } = deps;
 
   app.post("/v1/live-calls", { preHandler: authenticate }, async (request, reply) => {
     const parsed = z.object({ channel: z.literal("in_app"), ...languagePair.shape }).safeParse(request.body);
@@ -148,7 +149,6 @@ export function registerLiveCallRoutes(app: FastifyInstance, deps: Dependencies)
   });
 
   app.post<{ Params: { id: string } }>("/v1/live-calls/:id/translation-session", { preHandler: authenticate }, async (request, reply) => {
-    if (!openAiApiKey) return fail(reply, 503, "LIVE_TRANSLATION_NOT_CONFIGURED", "Live translation is not configured yet.");
     const currentUserId = userId(request);
     const { data: call } = await supabaseAdmin.from("voicebridge_live_calls")
       .select("id,status").eq("id", request.params.id).maybeSingle();
@@ -159,6 +159,34 @@ export function registerLiveCallRoutes(app: FastifyInstance, deps: Dependencies)
     const others = (participants || []).filter((participant) => participant.user_id !== currentUserId && !participant.left_at);
     if (!mine || others.length !== 1) return fail(reply, 403, "LIVE_CALL_PARTICIPANT_REQUIRED", "Only active call participants can start translation.");
     try {
+      if (geminiApiKey) {
+        const now = Date.now();
+        const response = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
+          method: "POST",
+          headers: { "x-goog-api-key": geminiApiKey, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uses: 1,
+            expireTime: new Date(now + 30 * 60 * 1000).toISOString(),
+            newSessionExpireTime: new Date(now + 60 * 1000).toISOString(),
+            bidiGenerateContentSetup: {
+              model: "models/gemini-4-live-translate",
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              generationConfig: {
+                responseModalities: ["AUDIO"],
+                translationConfig: { targetLanguageCode: mine.preferred_language, echoTargetLanguage: false },
+              },
+            },
+          }),
+        });
+        const payload = await response.json() as { name?: string; expireTime?: string; error?: { message?: string } };
+        if (!response.ok || !payload.name) {
+          request.log.error({ status: response.status, providerError: payload.error?.message }, "Gemini Live translation token creation failed");
+          return fail(reply, 502, "LIVE_TRANSLATION_SESSION_FAILED", "Google could not prepare the translation session.");
+        }
+        return { provider: "gemini", token: payload.name, expiresAt: payload.expireTime, targetLanguage: mine.preferred_language };
+      }
+      if (!openAiApiKey) return fail(reply, 503, "LIVE_TRANSLATION_NOT_CONFIGURED", "Add GEMINI_API_KEY or OPENAI_API_KEY to enable live translation.");
       const response = await fetch("https://api.openai.com/v1/realtime/translations/client_secrets", {
         method: "POST",
         headers: { Authorization: `Bearer ${openAiApiKey}`, "Content-Type": "application/json" },
@@ -182,7 +210,7 @@ export function registerLiveCallRoutes(app: FastifyInstance, deps: Dependencies)
       }
       const clientSecret = typeof payload.client_secret === "string" ? payload.client_secret : payload.client_secret?.value;
       if (!clientSecret) return fail(reply, 502, "LIVE_TRANSLATION_SESSION_INVALID", "The translation provider returned an invalid session.");
-      return { clientSecret, expiresAt: typeof payload.client_secret === "object" ? payload.client_secret.expires_at : undefined, targetLanguage: mine.preferred_language };
+      return { provider: "openai", clientSecret, expiresAt: typeof payload.client_secret === "object" ? payload.client_secret.expires_at : undefined, targetLanguage: mine.preferred_language };
     } catch (error) {
       request.log.error({ error }, "OpenAI live translation request failed");
       return fail(reply, 502, "LIVE_TRANSLATION_SESSION_FAILED", "The translation session could not be prepared.");

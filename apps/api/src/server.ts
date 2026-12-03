@@ -35,6 +35,7 @@ const env = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional(),
   ELEVENLABS_API_KEY: z.string().optional(),
   OPENAI_API_KEY: z.string().optional(),
+  GEMINI_API_KEY: z.string().optional(),
   WHATSAPP_ACCESS_TOKEN: z.string().optional(),
   WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
   WHATSAPP_BUSINESS_ACCOUNT_ID: z.string().optional(),
@@ -91,7 +92,7 @@ await app.register(helmet, {
       fontSrc: ["'self'", "data:"],
       imgSrc: ["'self'", "data:", "blob:"],
       mediaSrc: ["'self'", "blob:", supabaseOrigin],
-      connectSrc: ["'self'", supabaseOrigin, supabaseRealtime, "https://api.openai.com"],
+      connectSrc: ["'self'", supabaseOrigin, supabaseRealtime, "https://api.openai.com", "wss://generativelanguage.googleapis.com"],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       frameAncestors: ["'self'"],
@@ -253,7 +254,7 @@ if (env.PERSONAL_WHATSAPP_PILOT_ENABLED === "true") {
 
 // In-app two-party calls use WebRTC for media, Supabase Realtime for private signaling,
 // and short-lived OpenAI Realtime Translation client secrets for each listening language.
-registerLiveCallRoutes(app, { supabaseAdmin, authenticate, openAiApiKey: env.OPENAI_API_KEY });
+registerLiveCallRoutes(app, { supabaseAdmin, authenticate, openAiApiKey: env.OPENAI_API_KEY, geminiApiKey: env.GEMINI_API_KEY });
 registerOwnerAdminRoutes(app, { supabaseAdmin, authenticate, ownerEmail: env.VOICEBRIDGE_OWNER_EMAIL });
 
 async function readUpload(part: MultipartFile) {
