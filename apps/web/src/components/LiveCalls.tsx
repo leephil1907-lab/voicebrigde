@@ -182,6 +182,7 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
           }));
           if (remoteAudioRef.current) remoteAudioRef.current.volume = 0.16;
         };
+        remoteTrack.onunmute = () => { if (remoteAudioRef.current) remoteAudioRef.current.volume = 0.16; };
         socket.onmessage = event => {
           try {
             const message = JSON.parse(event.data) as {
@@ -257,6 +258,11 @@ export function LiveCalls({ client, getToken, signedIn, onSignIn, onMessage }: P
       await pc.setRemoteDescription({ type: "answer", sdp: await response.text() });
     } catch (e) {
       sidecarRef.current?.close(); sidecarRef.current = null;
+      geminiSocketRef.current?.close(); geminiSocketRef.current = null;
+      geminiProcessorRef.current?.disconnect(); geminiProcessorRef.current = null;
+      geminiSourceRef.current?.disconnect(); geminiSourceRef.current = null;
+      geminiMuteRef.current?.disconnect(); geminiMuteRef.current = null;
+      if (geminiContextRef.current) { void geminiContextRef.current.close(); geminiContextRef.current = null; }
       if (remoteAudioRef.current) remoteAudioRef.current.volume = 1;
       setError(e instanceof Error ? e.message : "Could not start live translation.");
     }
